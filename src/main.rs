@@ -3,8 +3,13 @@
 
 #![windows_subsystem = "windows"]
 
+// первым: макросы log_info!/log_warn!/log_error! нужны всем модулям ниже
+#[macro_use]
+mod logger;
+
 mod app;
 mod draw;
+mod info;
 mod media;
 mod model;
 mod native;
@@ -122,6 +127,7 @@ fn show_menu(hwnd: HWND, x: i32, y: i32, hover: bool, peek: bool) -> u32 {
         let _ = AppendMenuW(m, MF_STRING | chk(native::autostart_enabled()), MenuCmd::Autostart as usize, w!("Запускать вместе с Windows"));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(m, MF_STRING, MenuCmd::Diagnose as usize, w!("Диагностика (что видит островок)"));
+        let _ = AppendMenuW(m, MF_STRING, MenuCmd::Logs as usize, w!("Открыть папку с логами"));
         let _ = AppendMenuW(m, MF_STRING, MenuCmd::Exit as usize, w!("Выход"));
         let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, x, y, 0, hwnd, None);
@@ -135,8 +141,14 @@ fn main() {
         // один экземпляр
         let _mutex = CreateMutexW(None, true, w!("MusicPlayer.SingleInstance.v1"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            log_info!("Уже запущена другая копия — выходим");
             return;
         }
+
+        logger::init();
+        log_info!("===== Music Player {} запущен =====", env!("CARGO_PKG_VERSION"));
+        log_info!("Файл программы: {}", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default());
+        log_info!("Автозапуск: {}", if native::autostart_enabled() { "включён" } else { "выключен" });
 
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -171,7 +183,11 @@ fn main() {
             hinst,
             None,
         )
-        .expect("CreateWindowExW");
+        .unwrap_or_else(|e| {
+            log_error!("Не удалось создать окно: {e}");
+            panic!("CreateWindowExW: {e}");
+        });
+        log_info!("Окно создано, DPI {}", windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd));
 
         // медиа-поток: будит UI сообщением WM_MEDIA
         let shared = Arc::new(Mutex::new(media::Snapshot::default()));
@@ -180,13 +196,16 @@ fn main() {
             let _ = PostMessageW(HWND(raw as _), WM_MEDIA, WPARAM(0), LPARAM(0));
         });
 
-        APP.with(|a| *a.borrow_mut() = Some(App::new(hwnd, shared, tx)));
+        let info = info::spawn();
+
+        APP.with(|a| *a.borrow_mut() = Some(App::new(hwnd, shared, tx, info)));
 
         // главный цикл: сообщения + анимация, синхронизированная с монитором
         let mut msg = MSG::default();
         loop {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
+                    log_info!("===== Music Player завершён =====");
                     return;
                 }
                 let _ = TranslateMessage(&msg);

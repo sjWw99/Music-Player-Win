@@ -49,7 +49,9 @@ impl Settings {
                 let _ = std::fs::create_dir_all(dir);
             }
             if let Ok(s) = serde_json::to_string_pretty(self) {
-                let _ = std::fs::write(p, s);
+                if let Err(e) = std::fs::write(&p, s) {
+                    log_warn!("Не удалось сохранить настройки в {}: {e}", p.display());
+                }
             }
         }
     }

@@ -87,3 +87,96 @@ pub struct ListItem {
     /// когда трек начал играть (для истории)
     pub at: Option<Instant>,
 }
+
+
+/// Нагрузка на ПК — для панели «‹‹».
+#[derive(Clone, Default, Debug)]
+pub struct InfoSnap {
+    /// загрузка процессора, 0..1
+    pub cpu: Option<f32>,
+    /// занятая память, 0..1
+    pub ram: Option<f32>,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+    /// загрузка видеокарты (3D), 0..1
+    pub gpu: Option<f32>,
+
+    /// модель процессора, например «AMD Ryzen 7 5800H»
+    pub cpu_name: String,
+    pub cpu_cores: u32,
+    pub cpu_threads: u32,
+    /// базовая частота, МГц
+    pub cpu_mhz: u32,
+    /// модель видеокарты, например «NVIDIA GeForce RTX 3060»
+    pub gpu_name: String,
+    /// выделенная видеопамять, МБ
+    pub gpu_vram_mb: u64,
+}
+
+/// Русское множественное число: 1 ядро, 2 ядра, 5 ядер.
+pub fn plural(n: u64, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
+    let (d, h) = (n % 10, n % 100);
+    if d == 1 && h != 11 {
+        one
+    } else if (2..=4).contains(&d) && !(12..=14).contains(&h) {
+        few
+    } else {
+        many
+    }
+}
+
+/// «8 ядер · 16 потоков · 3.2 ГГц» (пропускает неизвестное).
+pub fn cpu_details(i: &InfoSnap) -> String {
+    let mut parts = Vec::new();
+    if i.cpu_cores > 0 {
+        let n = i.cpu_cores as u64;
+        parts.push(format!("{n} {}", plural(n, "ядро", "ядра", "ядер")));
+    }
+    if i.cpu_threads > 0 && i.cpu_threads != i.cpu_cores {
+        let n = i.cpu_threads as u64;
+        parts.push(format!("{n} {}", plural(n, "поток", "потока", "потоков")));
+    }
+    if i.cpu_mhz > 0 {
+        parts.push(format!("{:.1} ГГц", i.cpu_mhz as f64 / 1000.0));
+    }
+    parts.join("  ·  ")
+}
+
+/// «6 ГБ видеопамяти» / «512 МБ видеопамяти».
+pub fn vram_text(mb: u64) -> String {
+    if mb == 0 {
+        String::new()
+    } else if mb >= 1000 {
+        format!("{} ГБ видеопамяти", (mb as f64 / 1024.0).round().max(1.0))
+    } else {
+        format!("{mb} МБ видеопамяти")
+    }
+}
+
+/// Короткое название процессора: без (R)/(TM), «with Radeon Graphics»,
+/// «CPU @ 2.50GHz» (частота показывается отдельно) и «6-Core Processor».
+pub fn clean_cpu_name(s: &str) -> String {
+    let mut s = s.to_string();
+    for junk in ["(R)", "(r)", "(TM)", "(tm)", "(C)"] {
+        s = s.replace(junk, "");
+    }
+    for cut in [" with ", " @ "] {
+        if let Some(i) = s.find(cut) {
+            s.truncate(i);
+        }
+    }
+    let mut words: Vec<&str> = s.split_whitespace().collect();
+    loop {
+        match words.last() {
+            Some(w) if w.eq_ignore_ascii_case("processor") || w.eq_ignore_ascii_case("cpu") => {
+                words.pop();
+            }
+            // «6-Core», «Eight-Core», «Quad-Core»
+            Some(w) if w.to_ascii_lowercase().ends_with("-core") && words.len() > 1 => {
+                words.pop();
+            }
+            _ => break,
+        }
+    }
+    words.join(" ")
+}

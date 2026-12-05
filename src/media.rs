@@ -61,12 +61,20 @@ pub fn spawn(shared: Arc<Mutex<Snapshot>>, wake: impl Fn() + Send + 'static) -> 
             unsafe {
                 let _ = RoInitialize(RO_INIT_MULTITHREADED);
             }
+            let mut warned = false;
             let mgr = loop {
                 match Manager::RequestAsync().and_then(|op| op.get()) {
                     Ok(m) => break m,
-                    Err(_) => std::thread::sleep(Duration::from_secs(5)),
+                    Err(e) => {
+                        if !warned {
+                            warned = true;
+                            log_error!("Медиа-интерфейс Windows (SMTC) недоступен, повтор каждые 5 с: {e}");
+                        }
+                        std::thread::sleep(Duration::from_secs(5));
+                    }
                 }
             };
+            log_info!("Медиа-интерфейс Windows подключён");
             let mut w = Worker {
                 mgr,
                 entries: Vec::new(),
@@ -79,7 +87,11 @@ pub fn spawn(shared: Arc<Mutex<Snapshot>>, wake: impl Fn() + Send + 'static) -> 
                 history_arc: Arc::new(Vec::new()),
                 history_key: String::new(),
                 uia: crate::uia::Uia::new(),
+                shown_key: String::from("\u{0}"),
             };
+            if w.uia.is_none() {
+                log_warn!("UI Automation недоступен — фоновые вкладки браузера не будут видны");
+            }
             loop {
                 match rx.recv_timeout(Duration::from_millis(300)) {
                     Ok(cmd) => {
@@ -114,6 +126,8 @@ struct Worker {
     uia: Option<crate::uia::Uia>,
     /// ключ трека в history[0]
     history_key: String,
+    /// что показывалось на островке в прошлый раз (для журнала)
+    shown_key: String,
 }
 
 const HISTORY_MAX: usize = 100;
@@ -134,10 +148,14 @@ impl Worker {
         }
         let live_ids: Vec<usize> = live.iter().map(session_id).collect();
 
+        for e in self.entries.iter().filter(|e| !live_ids.contains(&e.id)) {
+            log_info!("Источник звука закрыт: {} (был распознан как {:?})", e.aumid, e.track.kind);
+        }
         self.entries.retain(|e| live_ids.contains(&e.id));
         for (s, id) in live.into_iter().zip(live_ids) {
             if !self.entries.iter().any(|e| e.id == id) {
                 let aumid = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+                log_info!("Новый источник звука: {aumid}");
                 self.entries.push(Entry {
                     id,
                     session: s,
@@ -197,7 +215,26 @@ impl Worker {
             }
         }
         self.last_key = key;
+        self.log_shown();
         self.update_history();
+    }
+
+    /// В журнал — что сейчас на островке (только при изменении).
+    fn log_shown(&mut self) {
+        let (key, line) = match self.cur() {
+            Some(e) => (
+                format!("{}\u{1}{}\u{1}{:?}", e.id, e.key, e.track.kind),
+                format!("На островке: {:?} «{}» — {} (источник {})", e.track.kind, e.track.title, e.track.artist, e.aumid),
+            ),
+            None => {
+                let others = self.entries.len();
+                (String::new(), format!("На островке: ничего (источников звука: {others}, ни один не из 4 сервисов)"))
+            }
+        };
+        if key != self.shown_key {
+            self.shown_key = key;
+            log_info!("{line}");
+        }
     }
 
     /// Записываем в историю каждый трек, который реально заиграл.
@@ -277,8 +314,12 @@ impl Worker {
             let _ = std::fs::create_dir_all(&dir);
             let path = dir.join("diagnostics.txt");
             // BOM, чтобы Блокнот точно открыл как UTF-8
-            if std::fs::write(&path, format!("\u{feff}{out}")).is_ok() {
-                native::shell_open(&path.display().to_string());
+            match std::fs::write(&path, format!("\u{feff}{out}")) {
+                Ok(()) => {
+                    log_info!("Диагностика сохранена: {}", path.display());
+                    native::shell_open(&path.display().to_string());
+                }
+                Err(e) => log_error!("Не удалось сохранить диагностику в {}: {e}", path.display()),
             }
         }
     }
@@ -308,6 +349,8 @@ impl Worker {
             if pick.is_some() {
                 self.preferred = pick;
                 self.last_shown = pick;
+            } else {
+                log_warn!("Переключение на {kind:?}: нет источника звука этого сервиса");
             }
             return;
         }
@@ -315,15 +358,23 @@ impl Worker {
             self.diagnose();
             return;
         }
-        let Some(e) = self.cur() else { return };
+        let Some(e) = self.cur() else {
+            log_warn!("Команда управления пропущена: на островке нет трека");
+            return;
+        };
         let s = &e.session;
-        let _ = match cmd {
-            Cmd::Toggle => s.TryTogglePlayPauseAsync().and_then(|o| o.get()),
-            Cmd::Next => s.TrySkipNextAsync().and_then(|o| o.get()),
-            Cmd::Prev => s.TrySkipPreviousAsync().and_then(|o| o.get()),
-            Cmd::Seek(sec) => s.TryChangePlaybackPositionAsync(e.start_ticks + (sec * 1e7) as i64).and_then(|o| o.get()),
+        let (name, r) = match cmd {
+            Cmd::Toggle => ("пауза/воспроизведение", s.TryTogglePlayPauseAsync().and_then(|o| o.get())),
+            Cmd::Next => ("следующий", s.TrySkipNextAsync().and_then(|o| o.get())),
+            Cmd::Prev => ("предыдущий", s.TrySkipPreviousAsync().and_then(|o| o.get())),
+            Cmd::Seek(sec) => ("перемотка", s.TryChangePlaybackPositionAsync(e.start_ticks + (sec * 1e7) as i64).and_then(|o| o.get())),
             Cmd::Prefer(_) | Cmd::Diagnose => unreachable!(),
         };
+        match r {
+            Ok(true) => {}
+            Ok(false) => log_warn!("Плеер {} отклонил команду «{name}»", e.aumid),
+            Err(e2) => log_error!("Ошибка команды «{name}» для {}: {e2}", e.aumid),
+        }
     }
 }
 
@@ -366,7 +417,9 @@ fn refresh(e: &mut Entry, uia: &mut Option<crate::uia::Uia>) {
             e.art_tries = 0;
         }
         if changed || e.last_detect.elapsed() > Duration::from_secs(2) {
-            e.track.kind = match services::detect(&e.aumid, &e.track.title, &e.track.artist, uia) {
+            let old = e.track.kind;
+            let found = services::detect(&e.aumid, &e.track.title, &e.track.artist, uia);
+            e.track.kind = match found {
                 services::Found::Music(k) => k,
                 services::Found::NotMusic => Kind::Other,
                 // не удалось понять (например, вкладка в другом окне свёрнута) —
@@ -374,6 +427,17 @@ fn refresh(e: &mut Entry, uia: &mut Option<crate::uia::Uia>) {
                 services::Found::Unknown => e.track.kind,
             };
             e.last_detect = Instant::now();
+            if changed || e.track.kind != old {
+                log_info!(
+                    "Распознавание [{}] «{}» — {}: {:?} → {:?}{}",
+                    e.aumid,
+                    e.track.title,
+                    e.track.artist,
+                    found,
+                    e.track.kind,
+                    if e.track.kind == Kind::Other { " (игнорируется)" } else { "" }
+                );
+            }
         }
         // Обложка иногда приходит позже названия (или сначала старая, как у Spotify):
         // грузим, пока её нет, и перепроверяем через ~1 и ~3 секунды после смены трека.
@@ -391,7 +455,11 @@ fn refresh(e: &mut Entry, uia: &mut Option<crate::uia::Uia>) {
 
     // --- состояние воспроизведения ---
     if let Ok(info) = s.GetPlaybackInfo() {
+        let was = e.track.playing;
         e.track.playing = info.PlaybackStatus().map_or(false, |st| st == Status::Playing);
+        if was != e.track.playing && e.track.kind != Kind::Other {
+            log_info!("{:?}: {} «{}»", e.track.kind, if e.track.playing { "играет" } else { "пауза" }, e.track.title);
+        }
         if let Ok(c) = info.Controls() {
             e.track.can_prev = c.IsPreviousEnabled().unwrap_or(false);
             e.track.can_next = c.IsNextEnabled().unwrap_or(false);

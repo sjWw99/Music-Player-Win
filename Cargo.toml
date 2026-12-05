@@ -1,6 +1,6 @@
 [package]
 name = "music-player"
-version = "1.0.0"
+version = "1.2.0"
 edition = "2021"
 description = "Music Player — музыкальный «островок» для Windows: Spotify, Яндекс Музыка, SoundCloud, VK Музыка"
 
@@ -29,6 +29,8 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",

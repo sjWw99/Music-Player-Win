@@ -1,6 +1,6 @@
 //! Отрисовка кадра острова. Не зависит от Win32 — можно рендерить превью где угодно.
 
-use crate::model::{self as services, Kind, ListItem, Track};
+use crate::model::{self as services, InfoSnap, Kind, ListItem, Track};
 use crate::render::{rgba, rrect_path, Fonts, Painter, Weight};
 use tiny_skia::{Color, FillRule, Mask, Pixmap, PixmapPaint, Transform};
 
@@ -25,6 +25,8 @@ pub const PREV_X: f32 = 154.0;
 pub const PLAY_X: f32 = 220.0;
 pub const NEXT_X: f32 = 286.0;
 pub const LIST_BTN_X: f32 = 380.0;
+/// кнопка «‹‹» (нагрузка на ПК) — зеркально кнопке истории
+pub const INFO_BTN_X: f32 = WIN_W - LIST_BTN_X;
 pub const VOL_Y: f32 = 182.0;
 pub const VOL_X0: f32 = 66.0;
 pub const VOL_X1: f32 = 372.0;
@@ -51,11 +53,21 @@ pub enum Hit {
     Play,
     Next,
     ListBtn,
+    InfoBtn,
     Mute,
     Volume,
     Service(usize),
     /// строка списка (или пустое место в нём)
     List(Option<usize>),
+}
+
+/// Что открыто в нижней панели.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Panel {
+    /// «»» — история треков
+    History,
+    /// «‹‹» — нагрузка на ПК
+    Info,
 }
 
 impl Hit {
@@ -111,6 +123,8 @@ pub struct View<'a> {
     pub scroll: f32,
     pub scrolling: bool,
     pub history: &'a [ListItem],
+    pub panel: Panel,
+    pub info: &'a InfoSnap,
     /// размер не анимируется — содержимое целиком внутри острова
     pub settled: bool,
 }
@@ -370,9 +384,16 @@ fn draw_expanded(p: &mut Painter, fonts: &mut Fonts, v: &View) {
 
     // кнопки управления
     let (cp, cn, ct) = track.map_or((false, false, false), |t| (t.can_prev, t.can_next, t.can_toggle));
-    for (hit, cx, enabled, r) in [(Hit::Prev, PREV_X, cp, 22.0), (Hit::Play, PLAY_X, ct, 25.0), (Hit::Next, NEXT_X, cn, 22.0), (Hit::ListBtn, LIST_BTN_X, true, 17.0)] {
+    let panel_t = |p: Panel| if v.panel == p { v.list_t } else { 0.0 };
+    for (hit, cx, enabled, r) in [
+        (Hit::Prev, PREV_X, cp, 22.0),
+        (Hit::Play, PLAY_X, ct, 25.0),
+        (Hit::Next, NEXT_X, cn, 22.0),
+        (Hit::ListBtn, LIST_BTN_X, true, 17.0),
+        (Hit::InfoBtn, INFO_BTN_X, true, 17.0),
+    ] {
         let k = if v.pressed == hit { 0.88 } else { 1.0 };
-        let active_list = hit == Hit::ListBtn && v.list_t > 0.5;
+        let active_list = (hit == Hit::ListBtn && panel_t(Panel::History) > 0.5) || (hit == Hit::InfoBtn && panel_t(Panel::Info) > 0.5);
         if enabled && (v.hovered == hit || v.pressed == hit || active_list) {
             let a = if v.pressed == hit { 0.2 } else if active_list && v.hovered != hit { 0.1 } else { 0.13 };
             p.fill_circle(cx, CTRL_Y, r * k, rgba(WHITE, a));
@@ -384,7 +405,8 @@ fn draw_expanded(p: &mut Painter, fonts: &mut Fonts, v: &View) {
             Hit::Play => draw_play(p, cx, CTRL_Y, k, c),
             Hit::Next => draw_skip(p, cx, CTRL_Y, k, 1.0, c),
             Hit::Prev => draw_skip(p, cx, CTRL_Y, k, -1.0, c),
-            _ => draw_chevrons(p, cx, CTRL_Y, k, v.list_t, rgba(WHITE, 0.85)),
+            Hit::InfoBtn => draw_chevrons(p, cx, CTRL_Y, k, panel_t(Panel::Info), -1.0, rgba(WHITE, 0.85)),
+            _ => draw_chevrons(p, cx, CTRL_Y, k, panel_t(Panel::History), 1.0, rgba(WHITE, 0.85)),
         }
     }
 
@@ -426,11 +448,18 @@ fn draw_expanded(p: &mut Painter, fonts: &mut Fonts, v: &View) {
     // --- шапка плейлиста (видна, когда остров вытягивается вниз) ---
     if v.list_t > 0.01 {
         p.fill_rrect(CX, LIST_TOP - 0.5, CR - CX, 1.0, 0.5, rgba(WHITE, 0.1));
-        p.text(fonts, "История", 13.0, Weight::Semibold, CX, TABS_Y + 5.0, WHITE, 0.95);
-        let n = v.history.len();
-        if n > 0 {
-            let label = format!("{} {}", n, plural(n, "трек", "трека", "треков"));
-            p.text_right(fonts, &label, 11.0, Weight::Regular, CR, TABS_Y + 6.0, WHITE, 0.45);
+        match v.panel {
+            Panel::History => {
+                p.text(fonts, "История", 13.0, Weight::Semibold, CX, TABS_Y + 5.0, WHITE, 0.95);
+                let n = v.history.len();
+                if n > 0 {
+                    let label = format!("{} {}", n, plural(n, "трек", "трека", "треков"));
+                    p.text_right(fonts, &label, 11.0, Weight::Regular, CR, TABS_Y + 6.0, WHITE, 0.45);
+                }
+            }
+            Panel::Info => {
+                p.text(fonts, "Система", 13.0, Weight::Semibold, CX, TABS_Y + 5.0, WHITE, 0.95);
+            }
         }
     }
 }
@@ -443,6 +472,9 @@ fn draw_list(layer: &mut Pixmap, list_layer: &mut Pixmap, fonts: &mut Fonts, v: 
     let content = list_content(v.history);
     {
         let mut p = Painter::with_offset(list_layer, s, VP_X, VP_Y);
+        if v.panel == Panel::Info {
+            draw_info(&mut p, fonts, v);
+        } else {
         match &content {
             ListContent::Items { items } => {
                 let first = (v.scroll / ROW_H).floor().max(0.0) as usize;
@@ -493,6 +525,7 @@ fn draw_list(layer: &mut Pixmap, list_layer: &mut Pixmap, fonts: &mut Fonts, v: 
                     p.text(fonts, &t, 12.0, Weight::Regular, cx - w / 2.0, VP_Y + 104.0, WHITE, 0.5);
                 }
             }
+        }
         }
     }
 
@@ -620,11 +653,12 @@ fn draw_skip(p: &mut Painter, cx: f32, cy: f32, k: f32, dir: f32, c: Color) {
     }
 }
 
-/// «>>» — поворачивается вниз, когда плейлист открыт.
-fn draw_chevrons(p: &mut Painter, cx: f32, cy: f32, k: f32, open_t: f32, c: Color) {
+/// «>>» (dir = 1) или «<<» (dir = -1) — поворачивается вниз, когда панель открыта.
+fn draw_chevrons(p: &mut Painter, cx: f32, cy: f32, k: f32, open_t: f32, dir: f32, c: Color) {
     let ang = open_t.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2;
     let (sn, cs) = ang.sin_cos();
-    let rot = |x: f32, y: f32| (cx + (x * cs - y * sn) * k, cy + (x * sn + y * cs) * k);
+    // «<<» — зеркальное отражение «>>»: после поворота тоже смотрит вниз
+    let rot = |x: f32, y: f32| (cx + dir * (x * cs - y * sn) * k, cy + (x * sn + y * cs) * k);
     for dx in [-4.0f32, 3.0] {
         p.polyline(&[rot(dx - 2.5, -5.5), rot(dx + 3.0, 0.0), rot(dx - 2.5, 5.5)], 2.3, c);
     }
@@ -653,4 +687,61 @@ fn draw_note_scaled(p: &mut Painter, cx: f32, cy: f32, k: f32, c: Color) {
     p.fill_circle(cx - 3.5 * k, cy + 6.0 * k, 4.5 * k, c);
     p.fill_rrect(cx - 0.2 * k, cy - 10.0 * k, 2.2 * k, 16.5 * k, 1.0 * k, c);
     p.polygon(&[(cx + 1.5 * k, cy - 10.0 * k), (cx + 8.0 * k, cy - 6.0 * k), (cx + 8.0 * k, cy - 2.5 * k), (cx + 1.5 * k, cy - 6.0 * k)], 1.0 * k, c);
+}
+
+// ---------------------------------------------------------------------------
+//  Панель «‹‹»: нагрузка на ПК
+// ---------------------------------------------------------------------------
+
+fn draw_info(p: &mut Painter, fonts: &mut Fonts, v: &View) {
+    let s = v.scale;
+    let info = v.info;
+    let pct = |f: Option<f32>| f.map(|f| format!("{:.0}%", f * 100.0)).unwrap_or_else(|| "—".into());
+    let ram_label = match info.ram {
+        Some(f) if info.ram_total_gb > 0.0 => format!("{:.1} / {:.0} ГБ  ·  {:.0}%", info.ram_used_gb, info.ram_total_gb, f * 100.0),
+        _ => "—".into(),
+    };
+    // под названием — модель и характеристики
+    let join = |a: &str, b: String| match (a.is_empty(), b.is_empty()) {
+        (false, false) => format!("{a}  ·  {b}"),
+        (false, true) => a.to_string(),
+        (true, false) => b,
+        (true, true) => String::new(),
+    };
+    let cpu_sub = join(&info.cpu_name, services::cpu_details(info));
+    let gpu_sub = join(&info.gpu_name, services::vram_text(info.gpu_vram_mb));
+    let ram_sub = if info.ram_total_gb > 0.0 { format!("Свободно {:.1} ГБ", (info.ram_total_gb - info.ram_used_gb).max(0.0)) } else { String::new() };
+    let rows: [(&str, Option<f32>, String, String); 3] = [
+        ("Процессор", info.cpu, pct(info.cpu), cpu_sub),
+        ("Память", info.ram, ram_label, ram_sub),
+        ("Видеокарта", info.gpu, pct(info.gpu), gpu_sub),
+    ];
+    for (i, (name, frac, label, sub)) in rows.iter().enumerate() {
+        let ry = VP_Y + 12.0 + i as f32 * 68.0;
+        p.text(fonts, name, 13.5, Weight::Semibold, CX, ry, WHITE, 0.92);
+        p.text_right(fonts, label, 13.0, Weight::Regular, CR, ry + 0.5, WHITE, 0.6);
+        if !sub.is_empty() {
+            let sub = fonts.ellipsize(sub, 11.5, Weight::Regular, s, CR - CX);
+            p.text(fonts, &sub, 11.5, Weight::Regular, CX, ry + 21.0, WHITE, 0.45);
+        }
+        let by = ry + 42.0;
+        p.fill_rrect(CX, by, CR - CX, 7.0, 3.5, rgba(WHITE, 0.12));
+        if let Some(f) = frac {
+            let f = f.clamp(0.0, 1.0);
+            if f > 0.0 {
+                p.fill_rrect(CX, by, ((CR - CX) * f).max(7.0), 7.0, 3.5, rgba(load_color(f), 1.0));
+            }
+        }
+    }
+}
+
+/// Зелёный → жёлтый → красный по нагрузке.
+fn load_color(f: f32) -> [u8; 3] {
+    if f < 0.6 {
+        [0x30, 0xD1, 0x58]
+    } else if f < 0.85 {
+        [0xFF, 0xD6, 0x0A]
+    } else {
+        [0xFF, 0x45, 0x3A]
+    }
 }

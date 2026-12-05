@@ -7,8 +7,8 @@ mod render;
 #[path = "../src/draw.rs"]
 mod draw;
 
-use draw::{Hit, View};
-use model::{Kind, ListItem, Track};
+use draw::{Hit, Panel, View};
+use model::{InfoSnap, Kind, ListItem, Track};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tiny_skia::*;
@@ -56,8 +56,22 @@ fn main() {
         ("expanded", 0.0, (400.0, draw::EXP_H), Hit::ListBtn, 0.0, &history),
         ("list_history", 1.0, full, Hit::List(Some(2)), 0.0, &history),
         ("list_history_scrolled", 1.0, full, Hit::None, 80.0, &history),
+        ("info", 1.0, full, Hit::InfoBtn, 0.0, &history),
         ("list_empty", 1.0, full, Hit::None, 0.0, &[]),
     ];
+    let info = InfoSnap {
+        cpu: Some(0.23),
+        ram: Some(0.51),
+        ram_used_gb: 8.1,
+        ram_total_gb: 16.0,
+        gpu: Some(0.88),
+        cpu_name: "AMD Ryzen 7 5800H with Radeon Graphics".into(),
+        cpu_cores: 8,
+        cpu_threads: 16,
+        cpu_mhz: 3200,
+        gpu_name: "NVIDIA GeForce RTX 3060 Laptop GPU".into(),
+        gpu_vram_mb: 6144,
+    };
     for (name, list_t, (iw, ih), hov, scroll, hist) in cases {
         // как в программе: буфер только под остров + тень, со смещением
         let (ix, iy) = ((draw::WIN_W - iw) / 2.0, draw::TOP_GAP);
@@ -88,6 +102,8 @@ fn main() {
             scroll,
             scrolling: scroll > 0.0,
             history: hist,
+            panel: if name.starts_with("info") { Panel::Info } else { Panel::History },
+            info: &info,
             settled: true,
         };
         draw::render(&mut pm, &mut layer, &mut ll, &mut mask, &mut fonts, &v, (x0 as f32 / s, y0 as f32 / s));

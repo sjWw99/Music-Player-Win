@@ -59,9 +59,14 @@ const NOT_MUSIC: &[&str] = &[
     "apple music", "zvuk.com", "сберзвук",
 ];
 
+/// Однозначные признаки вкладки одного из наших сервисов (по её заголовку).
+/// Всё, что не опознано, — НЕ наш сервис: работаем по белому списку.
 fn kind_from_text(t: &str) -> Kind {
     let l = t.to_lowercase();
-    // сначала однозначные названия наших сервисов
+    // сначала отсекаем чужие сайты: «Spotify playlist - YouTube» — это YouTube
+    if is_not_music(&l) {
+        return Kind::Other;
+    }
     if l.contains("soundcloud") {
         return Kind::SoundCloud;
     }
@@ -71,38 +76,63 @@ fn kind_from_text(t: &str) -> Kind {
     if l.contains("spotify") {
         return Kind::Spotify;
     }
-    if NOT_MUSIC.iter().any(|w| l.contains(w)) {
-        return Kind::Other;
-    }
-    if l.contains("vk музык") || l.contains("vk music") || l.contains("вконтакте")
-        || t.contains("| VK") || t.contains("VK |") || t.starts_with("VK ") || l.starts_with("музыка")
-    {
+    if is_vk_music(&l) {
         return Kind::Vk;
     }
     Kind::Other
 }
 
-fn is_not_music(t: &str) -> bool {
-    let l = t.to_lowercase();
+/// Вкладка именно VK Музыки, а не любая страница ВКонтакте (лента, видео, мессенджер).
+fn is_vk_music(l: &str) -> bool {
+    let l = l.trim();
+    l.contains("vk музык")
+        || l.contains("vk music")
+        || l.contains("музыка вконтакте")
+        || l.contains("vk.com/audio")
+        || l == "музыка"
+        || (l.starts_with("музыка") && (l.contains("vk") || l.contains("вконтакте")))
+}
+
+fn is_not_music(l: &str) -> bool {
     NOT_MUSIC.iter().any(|w| l.contains(w))
 }
 
-/// Сервис по заголовку вкладки, где играет этот трек.
-fn kind_of_playing_tab(wt: &str) -> Kind {
+/// Сервис по заголовку вкладки, в которой нашлось название играющего трека.
+/// `title` и `artist` — уже в нижнем регистре.
+fn kind_of_playing_tab(wt: &str, title: &str, artist: &str) -> Kind {
     let k = kind_from_text(wt);
-    if k != Kind::Other || is_not_music(wt) {
+    if k != Kind::Other || is_not_music(&wt.to_lowercase()) {
         return k;
     }
-    // веб-плеер Spotify во время игры пишет в заголовке «Трек • Исполнитель»
-    if wt.contains(" • ") {
-        return Kind::Spotify;
+    let wl = wt.to_lowercase();
+    // веб-плеер Spotify во время игры пишет в заголовке ровно «Трек • Исполнитель».
+    // Проверяем и трек, и исполнителя: « • » встречается в заголовках многих сайтов.
+    // После « • » должен идти только исполнитель (и, возможно, имя браузера в заголовке окна),
+    // иначе это чужой сайт вроде «Стрим • Канал на Kick».
+    if !title.is_empty() && !artist.is_empty() {
+        if let Some(rest) = wl.trim().strip_prefix(&format!("{title} • ")) {
+            if let Some(tail) = rest.strip_prefix(artist) {
+                if tail.trim().is_empty() || is_browser_suffix(tail) {
+                    return Kind::Spotify;
+                }
+            }
+        }
     }
     // SoundCloud во время игры: «▶ Трек by Исполнитель»
-    let t = wt.trim_start();
-    if (t.starts_with('▶') || t.starts_with('►')) && wt.contains(" by ") {
+    let t = wl.trim_start();
+    if (t.starts_with('▶') || t.starts_with('►')) && !title.is_empty() && wl.contains(&format!("{title} by ")) {
         return Kind::SoundCloud;
     }
     Kind::Other
+}
+
+/// « - Google Chrome», « — Mozilla Firefox» и т.п. в конце заголовка окна.
+fn is_browser_suffix(tail: &str) -> bool {
+    let t = tail.trim_start();
+    (t.starts_with("- ") || t.starts_with("— "))
+        && ["chrome", "firefox", "edge", "opera", "яндекс", "yandex", "brave", "vivaldi", "браузер", "browser", "arc", "chromium", "thorium", "floorp", "librewolf", "zen"]
+            .iter()
+            .any(|b| t.contains(b))
 }
 
 /// Видимые окна браузеров: (окно, процесс, заголовок).
@@ -116,27 +146,34 @@ pub fn browser_windows() -> Vec<(isize, String, String)> {
         .collect()
 }
 
-/// Ищет заголовок с названием трека: это вкладка, где он играет.
+/// Ищет вкладки с названием трека: в одной из них он и играет.
+/// Если такие вкладки есть, но ни одна не наш сервис, — значит, играет чужой сайт.
 fn match_playing(titles: &[String], title: &str, artist: &str) -> Option<Found> {
     if title.chars().count() < 2 {
         return None;
     }
-    let mut best: Option<(i32, &str)> = None;
+    let mut best: Option<(i32, Kind)> = None;
+    let mut any_match = false;
     for wt in titles {
         let wl = wt.to_lowercase();
         if !wl.contains(title) {
             continue;
         }
+        any_match = true;
+        let k = kind_of_playing_tab(wt, title, artist);
+        if k == Kind::Other {
+            continue;
+        }
         let score = 2 + (!artist.is_empty() && wl.contains(artist)) as i32;
         if best.map_or(true, |(b, _)| score > b) {
-            best = Some((score, wt.as_str()));
+            best = Some((score, k));
         }
     }
-    let (_, wt) = best?;
-    match kind_of_playing_tab(wt) {
-        Kind::Other if is_not_music(wt) => Some(Found::NotMusic),
-        Kind::Other => None, // сайт не опознан — смотрим дальше
-        k => Some(Found::Music(k)),
+    match best {
+        Some((_, k)) => Some(Found::Music(k)),
+        // трек виден только во вкладках чужих/неизвестных сайтов (YouTube, RuTube, ...)
+        None if any_match => Some(Found::NotMusic),
+        None => None,
     }
 }
 
@@ -161,21 +198,25 @@ fn detect_in_browser(title: &str, artist: &str, uia: &mut Option<Uia>) -> Found 
         }
     }
 
-    // 3) название трека нигде не видно (у VK заголовок вкладки — просто «Музыка»):
-    //    если из наших сервисов открыт ровно один — значит, играет он
+    decide_without_title(&titles)
+}
+
+/// 3) Название трека не видно ни в одной вкладке (у VK заголовок вкладки — просто «Музыка»):
+///    если из наших сервисов открыт ровно один — играет он; если ни одного — точно не наш.
+fn decide_without_title(titles: &[String]) -> Found {
     let mut kinds: Vec<Kind> = titles.iter().map(|t| kind_from_text(t)).filter(|k| *k != Kind::Other).collect();
     kinds.sort_by_key(|k| *k as u8);
     kinds.dedup();
-    if kinds.len() == 1 {
-        Found::Music(kinds[0])
-    } else {
-        Found::Unknown
+    match kinds.len() {
+        0 => Found::NotMusic,
+        1 => Found::Music(kinds[0]),
+        _ => Found::Unknown,
     }
 }
 
 /// Для диагностики: как островок понимает заголовок окна.
 pub fn describe_title(t: &str) -> Kind {
-    kind_of_playing_tab(t)
+    kind_from_text(t)
 }
 
 /// Открывает приложение сервиса, если установлено, иначе сайт.

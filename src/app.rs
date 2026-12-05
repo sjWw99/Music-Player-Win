@@ -2,6 +2,7 @@
 
 use crate::draw::{self, *};
 use crate::media::{Cmd, Snapshot, Track};
+use crate::model::InfoSnap;
 use crate::native;
 use crate::render::Fonts;
 use crate::services::{self, Kind};
@@ -35,6 +36,7 @@ pub enum MenuCmd {
     Peek,
     Autostart,
     Diagnose,
+    Logs,
     Exit,
 }
 
@@ -146,8 +148,12 @@ pub struct App {
     /// открыто контекстное меню — не сворачиваемся под ним
     pub menu_open: bool,
 
-    // плейлист
+    // нижняя панель: история или нагрузка на ПК
     list_open: bool,
+    panel: Panel,
+    info_shared: Arc<Mutex<InfoSnap>>,
+    info: InfoSnap,
+    info_polled: Instant,
     scroll: f64,
     scroll_target: f64,
     scroll_vel: f64,
@@ -179,6 +185,7 @@ impl App {
         hwnd: HWND,
         shared: Arc<Mutex<Snapshot>>,
         tx: Sender<Cmd>,
+        info_shared: Arc<Mutex<InfoSnap>>,
     ) -> App {
         let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96);
         let scale = dpi as f64 / 96.0;
@@ -243,6 +250,10 @@ impl App {
             menu_request: None,
             menu_open: false,
             list_open: false,
+            panel: Panel::History,
+            info_shared,
+            info: InfoSnap::default(),
+            info_polled: Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now),
             scroll: 0.0,
             scroll_target: 0.0,
             scroll_vel: 0.0,
@@ -339,6 +350,10 @@ impl App {
         }
         self.list_open = open;
         if open {
+            log_info!("Открыта панель: {}", match self.panel { Panel::History => "история", Panel::Info => "система" });
+            if self.panel == Panel::Info {
+                self.pull_info();
+            }
             self.pinned = true; // чтобы не свернулся, пока листаешь
             self.scroll = 0.0;
             self.scroll_target = 0.0;
@@ -346,6 +361,33 @@ impl App {
         }
         self.set_target_size();
         self.clamp_target();
+        self.dirty = true;
+    }
+
+    /// Кнопки «»» и «‹‹»: повторное нажатие закрывает панель, другая — переключает.
+    fn toggle_panel(&mut self, p: Panel) {
+        if self.list_open && self.panel == p {
+            self.set_list_open(false);
+        } else if self.list_open {
+            self.panel = p;
+            log_info!("Панель переключена: {}", match p { Panel::History => "история", Panel::Info => "система" });
+            self.scroll = 0.0;
+            self.scroll_target = 0.0;
+            self.scroll_vel = 0.0;
+            self.pull_info();
+            self.dirty = true;
+        } else {
+            self.panel = p;
+            self.set_list_open(true);
+        }
+    }
+
+    /// Свежие цифры нагрузки из фонового потока.
+    fn pull_info(&mut self) {
+        self.info_polled = Instant::now();
+        if let Ok(g) = self.info_shared.lock() {
+            self.info = g.clone();
+        }
         self.dirty = true;
     }
 
@@ -360,6 +402,9 @@ impl App {
     }
 
     fn max_scroll(&self) -> f64 {
+        if self.panel == Panel::Info {
+            return 0.0;
+        }
         let c = draw::list_content(&self.snap.history);
         (draw::content_height(&c) - VP_H).max(0.0) as f64
     }
@@ -442,6 +487,9 @@ impl App {
                 return Hit::Body;
             }
             if in_rect(VP_X, VP_Y, VP_W, VP_H) {
+                if self.panel == Panel::Info {
+                    return Hit::List(None);
+                }
                 return match draw::list_content(&self.snap.history) {
                     ListContent::Items { items } => {
                         let i = ((y - VP_Y + self.scroll as f32) / ROW_H).floor();
@@ -470,6 +518,9 @@ impl App {
         }
         if near(LIST_BTN_X, CTRL_Y, 20.0) {
             return Hit::ListBtn;
+        }
+        if near(INFO_BTN_X, CTRL_Y, 20.0) {
+            return Hit::InfoBtn;
         }
         if near(MUTE_X + 1.0, VOL_Y, 13.0) {
             return Hit::Mute;
@@ -667,12 +718,14 @@ impl App {
             self.seeking = false;
             if let Some(t) = self.snap.current.as_mut() {
                 let pos = t.duration * self.seek_frac;
+                log_info!("Перемотка на {}", draw::fmt_time(pos));
                 t.position = pos;
                 t.stamp = Instant::now();
                 let _ = self.tx.send(Cmd::Seek(pos));
             }
         } else if self.vol_drag {
             self.vol_drag = false;
+            log_info!("Громкость: {:.0}%", self.vol * 100.0);
         } else if let Some(d) = self.list_drag.take() {
             // если только что тянули быстро — пусть едет по инерции
             if !d.moved || d.last_t.elapsed() > Duration::from_millis(80) {
@@ -759,6 +812,7 @@ impl App {
     fn activate(&mut self, h: Hit) {
         match h {
             Hit::Play => {
+                log_info!("Нажато: пауза/воспроизведение ({})", self.track().map(|t| if t.playing { "было: играет" } else { "было: пауза" }).unwrap_or("нет трека"));
                 // мгновенный отклик, не дожидаясь плеера
                 if let Some(t) = self.snap.current.as_mut() {
                     t.position = t.live_position();
@@ -768,15 +822,22 @@ impl App {
                 let _ = self.tx.send(Cmd::Toggle);
             }
             Hit::Next => {
+                log_info!("Нажато: следующий трек");
                 let _ = self.tx.send(Cmd::Next);
             }
             Hit::Prev => {
+                log_info!("Нажато: предыдущий трек");
                 let _ = self.tx.send(Cmd::Prev);
             }
-            Hit::ListBtn => self.set_list_open(!self.list_open),
-            Hit::Mute => self.toggle_mute(),
+            Hit::ListBtn => self.toggle_panel(Panel::History),
+            Hit::InfoBtn => self.toggle_panel(Panel::Info),
+            Hit::Mute => {
+                self.toggle_mute();
+                log_info!("Нажато: звук {}", if self.muted { "выключен" } else { "включён" });
+            }
             Hit::Service(i) => {
                 let svc = &services::ALL[i];
+                log_info!("Нажата кнопка сервиса {} ({})", svc.name, if self.snap.open[i] { "открыт — переключаемся" } else { "не открыт — запускаем" });
                 if self.snap.open[i] {
                     let _ = self.tx.send(Cmd::Prefer(svc.kind));
                 } else {
@@ -785,6 +846,7 @@ impl App {
             }
             Hit::Art => {
                 if let Some(t) = self.track() {
+                    log_info!("Нажата обложка: открыть {:?}", t.kind);
                     if t.kind != Kind::Other {
                         services::launch(services::get(t.kind));
                     }
@@ -796,20 +858,34 @@ impl App {
 
     pub fn menu_command(&mut self, cmd: u32) -> bool {
         match cmd {
-            x if x == MenuCmd::Center as u32 => self.snap_to_top_center(),
+            x if x == MenuCmd::Center as u32 => {
+                log_info!("Меню: вернуть наверх по центру");
+                self.snap_to_top_center();
+            }
             x if x == MenuCmd::Hover as u32 => {
                 self.settings.expand_on_hover = !self.settings.expand_on_hover;
+                log_info!("Меню: раскрывать при наведении = {}", self.settings.expand_on_hover);
                 self.settings.save();
             }
             x if x == MenuCmd::Peek as u32 => {
                 self.settings.peek_on_track_change = !self.settings.peek_on_track_change;
+                log_info!("Меню: показывать новый трек = {}", self.settings.peek_on_track_change);
                 self.settings.save();
             }
-            x if x == MenuCmd::Autostart as u32 => native::set_autostart(!native::autostart_enabled()),
+            x if x == MenuCmd::Autostart as u32 => {
+                let on = !native::autostart_enabled();
+                native::set_autostart(on);
+                log_info!("Меню: автозапуск = {on} (сейчас в реестре: {})", native::autostart_enabled());
+            }
             x if x == MenuCmd::Diagnose as u32 => {
+                log_info!("Меню: диагностика");
                 let _ = self.tx.send(Cmd::Diagnose);
             }
-            x if x == MenuCmd::Exit as u32 => return false,
+            x if x == MenuCmd::Logs as u32 => crate::logger::open_folder(),
+            x if x == MenuCmd::Exit as u32 => {
+                log_info!("Меню: выход");
+                return false;
+            }
             _ => {}
         }
         true
@@ -861,6 +937,11 @@ impl App {
         if self.peek_until.map_or(false, |t| now > t) {
             self.peek_until = None;
             self.try_collapse();
+        }
+
+        // открыта панель «Система» — раз в секунду берём свежие цифры
+        if self.list_open && self.panel == Panel::Info && self.info_polled.elapsed() > Duration::from_millis(1000) {
+            self.pull_info();
         }
 
         // громкость могли поменять кнопками клавиатуры — подхватываем
@@ -1063,6 +1144,8 @@ impl App {
             scroll: self.scroll as f32,
             scrolling: self.scrolling_until.is_some() || self.list_drag.is_some(),
             history: &self.snap.history,
+            panel: self.panel,
+            info: &self.info,
             settled: self.w == self.tw && self.h == self.th && self.stretch == 0.0,
         };
         draw::render(&mut self.pm, &mut self.layer, &mut self.list_layer, &mut self.cache, &mut self.fonts, &view, origin);
